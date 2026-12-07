@@ -1,4 +1,4 @@
-import ObjectModel, { AxisLetter, GCodeFileInfo, Layer, MachineStatus, Message, Plugin, PluginManifest, initObject } from "@duet3d/objectmodel";
+import ObjectModel, { type Authoritative, AxisLetter, GCodeFileInfo, Layer, MachineStatus, Message, Plugin, PluginManifest, type QueryScope, initObject } from "@duet3d/objectmodel";
 import type JSZip from "jszip";
 import { crc32 } from "@foxglove/crc";
 
@@ -13,7 +13,7 @@ import {
 	LoginError, BadVersionError, InvalidPasswordError, NoFreeSessionError,
 	CodeResponseError, CodeBufferError
 } from "./errors";
-import { combinePath, isAbortSignal, isPaused, isPrinting, strToTime, timeToStr } from "./utils";
+import { combinePath, isAbortSignal, strToTime, timeToStr } from "./utils";
 
 /**
  * Keys in the object model to skip when performing a query
@@ -34,68 +34,6 @@ interface ConnectResponse {
 	apiLevel?: number;
 	sessionTimeout: number;
 	sessionKey?: number;
-}
-
-/**
- * Structure of the live object model values as reported by the firmware. Leaves are `true`, arrays hold a
- * single template element describing what their items look like
- */
-type LiveShape = Record<string, any>;
-
-/**
- * Merge the structure of a live query response into the given shape.
- * Called once with a response that includes nulls to learn which paths are live at all, and on every
- * subsequent response so that items which did not exist yet at connect time are picked up as well
- * @param target Shape to merge into
- * @param source Live query response
- */
-function mergeLiveShape(target: LiveShape, source: any): LiveShape {
-	for (const [key, value] of Object.entries(source)) {
-		if (value instanceof Array) {
-			const template: LiveShape = (target[key] instanceof Array) ? target[key][0] : {};
-			for (const item of value) {
-				if (item !== null && item instanceof Object && !(item instanceof Array)) {
-					mergeLiveShape(template, item);
-				}
-			}
-			target[key] = [template];
-		} else if (value !== null && value instanceof Object) {
-			target[key] = mergeLiveShape((target[key] instanceof Object && !(target[key] instanceof Array)) ? target[key] : {}, value);
-		} else if (!(target[key] instanceof Object)) {
-			// A path seen as null stays a leaf, but one already known to hold a sub-object keeps its template
-			target[key] = true;
-		}
-	}
-	return target;
-}
-
-/**
- * Put back the null values that the firmware left out of a live query response.
- * A live response always reports every live value, so a path that is known to be live and missing from it
- * is null. Collections are exempt because the object model never makes them nullable - an array missing
- * from the response says nothing about its items
- * @param shape Learned structure of the live values
- * @param payload Live query response to patch in place
- */
-function applyLiveNulls(shape: LiveShape, payload: any): void {
-	for (const [key, expected] of Object.entries(shape)) {
-		if (key in payload) {
-			const value = payload[key];
-			if (expected instanceof Array) {
-				if (value instanceof Array) {
-					for (const item of value) {
-						if (item !== null && item instanceof Object && !(item instanceof Array)) {
-							applyLiveNulls(expected[0], item);
-						}
-					}
-				}
-			} else if (expected instanceof Object && value !== null && value instanceof Object && !(value instanceof Array)) {
-				applyLiveNulls(expected, value);
-			}
-		} else if (!(expected instanceof Array)) {
-			payload[key] = null;
-		}
-	}
 }
 
 /**
@@ -426,9 +364,7 @@ export class PollConnector extends BaseConnector {
 		this.cancelRequests();
 		this.lastJobFile = null;
 		this.lastSeqs = {};
-		this.lastStatus = null;
-		this.wasSimulating = false;
-		// don't reset lastUpTime in order to be able to detect resets
+		// don't reset lastUpTime in order to be able to detect resets, nor wasSimulating because the job may still be running
 
 		// Attempt to reconnect
 		const response = await BaseConnector.request("GET", `${this.settings.protocol}//${this.hostname}${this.settings.baseURL}rr_connect`, {
@@ -479,11 +415,6 @@ export class PollConnector extends BaseConnector {
 	 * List of pending codes to be resolved
 	 */
 	private pendingCodes: Array<PendingCode> = [];
-
-	/**
-	 * Learned structure of the live object model values, see {@link mergeLiveShape}
-	 */
-	private liveShape: LiveShape | null = null;
 
 	/**
 	 * Set when every object model key must be queried again regardless of its seq number
@@ -537,14 +468,40 @@ export class PollConnector extends BaseConnector {
 	private lastVolSeqs: Array<number> = []
 
 	/**
-	 * Last-known machine status
-	 */
-	private lastStatus: MachineStatus | null = null;
-
-	/**
 	 * Indicates if a simulation was being done
 	 */
 	private wasSimulating: boolean = false;
+
+	/**
+	 * Whether the last job data seen reported a running job, see {@link checkJobEnd}
+	 */
+	private jobWasRunning: boolean = false;
+
+	/**
+	 * Last duration of the running job in seconds
+	 */
+	private lastJobDuration: number = 0;
+
+	/**
+	 * Add the job end fields that RRF does not report to a job key query result if the job has ended since the last one.
+	 * RRF reports job.duration only while a job runs, which unlike the status is not affected by a feed hold, and a zero
+	 * lastDuration when a job did not run to completion. A job that completed within its first second reports zero as well
+	 * @param job Job data of a key query
+	 * @param cancelled Whether an ended job was cancelled if known otherwise
+	 */
+	private checkJobEnd(job: any, cancelled?: boolean) {
+		if (typeof job.duration === "number") {
+			this.jobWasRunning = true;
+			this.lastJobDuration = job.duration;
+		} else {
+			if (this.jobWasRunning) {
+				job.lastFileCancelled = cancelled ?? (job.lastDuration === 0 && this.lastJobDuration >= 1);
+				job.lastFileSimulated = this.wasSimulating;
+				this.wasSimulating = false;
+			}
+			this.jobWasRunning = false;
+		}
+	}
 
 	/**
 	 * Last-known uptime
@@ -560,12 +517,13 @@ export class PollConnector extends BaseConnector {
 	 * Update parts of the internal object model copy
 	 * @param key Key to update or null if it is a live response
 	 * @param data Model update data
+	 * @param authoritative Scope of the query that returned the data
 	 */
-	private maintainPartialModel(key: string | null, data: any) {
+	private maintainPartialModel(key: string | null, data: any, authoritative: Authoritative) {
 		if (key === null) {
-			this.partialModel.update(data);
+			this.partialModel.update(data, authoritative);
 		} else if (["directories", "limits", "job", "move", "state"].includes(key)) {
-			this.partialModel.update({ [key]: data });
+			this.partialModel.update({ [key]: data }, authoritative);
 		}
 	}
 
@@ -633,8 +591,18 @@ export class PollConnector extends BaseConnector {
 								keyResult.axes = await this.queryObjectModel("move.axes", "d99vo", true);
 							}
 
+							// A job that ended while the connection was down only shows up here. If RRF reports another file as the
+							// last one, more than one job ended and nothing is known about the one that was running
+							if (key === "job") {
+								const otherJob = typeof keyResult.duration !== "number" && keyResult.lastFileName !== this.partialModel.job.file.fileName;
+								if (otherJob) {
+									this.wasSimulating = false;
+								}
+								this.checkJobEnd(keyResult, otherJob ? false : undefined);
+							}
+
 							// Need this to keep track of the layers
-							this.maintainPartialModel(key, keyResult);
+							this.maintainPartialModel(key, keyResult, true);
 
 							// Update main object model
 							try {
@@ -650,70 +618,87 @@ export class PollConnector extends BaseConnector {
 								this.lastUptime = keyResult.upTime;
 							}
 						}
+
+						// Only the status tells a simulation, and the running job may have changed while the connection was down
+						if (this.partialModel.state.status === MachineStatus.simulating) {
+							this.wasSimulating = true;
+						} else if (this.partialModel.state.status === MachineStatus.processing || !this.jobWasRunning) {
+							this.wasSimulating = false;
+						}
 					} finally {
 						this.callbacks?.onConnectProgress(this, -1);
 					}
 				} else {
-					// Query live values. The first response after connecting includes nulls so that the
-					// paths which are live at all can be learned, see mergeLiveShape
-					const learnLiveShape = (this.liveShape === null);
-					const response = await this.request("GET", "rr_model", { flags: learnLiveShape ? "d99fn" : "d99f" });
+					// Query live values
+					const liveScope: QueryScope = { live: true, verbose: false, obsolete: this.obsoleteQueries };
+					const response = await this.request("GET", "rr_model", { flags: liveScope.obsolete ? "d99fo" : "d99f" });
 
 					// Remove seqs key, it is only maintained by the connector
 					const seqs = response.result.seqs;
 					delete response.result.seqs;
 
-					// Restore the omitted nulls before the fields below are added, so that those never
-					// end up in the learned shape and get nulled on a later response
-					if (learnLiveShape) {
-						this.liveShape = mergeLiveShape({}, response.result);
-					} else {
-						mergeLiveShape(this.liveShape!, response.result);
-						applyLiveNulls(this.liveShape!, response.result);
+					// Update fields that are not part of RRF yet. A firmware reset aborts a running job without telling how
+					const firmwareReset = response.result.state.upTime < this.lastUptime;
+					if (firmwareReset) {
+						if (this.jobWasRunning) {
+							response.result.job.lastFileCancelled = response.result.job.lastFileSimulated = false;
+						}
+						this.jobWasRunning = this.wasSimulating = false;
+					} else if (typeof response.result.job.duration === "number") {
+						this.jobWasRunning = true;
+						this.lastJobDuration = response.result.job.duration;
+						if (response.result.state.status === MachineStatus.simulating) {
+							this.wasSimulating = true;
+						} else if (response.result.state.status === MachineStatus.processing) {
+							this.wasSimulating = false;
+						}
 					}
 
-					// Update fields that are not part of RRF yet
-					if (!isPrinting(this.partialModel.state.status) && this.lastStatus !== null && isPrinting(this.lastStatus)) {
-						response.result.job.lastFileCancelled = isPaused(this.lastStatus);
-						response.result.job.lastFileSimulated = this.wasSimulating;
-					}
-
-					if (status === MachineStatus.simulating) {
-						this.wasSimulating = true;
-					} else if (!isPrinting(this.partialModel.state.status)) {
-						this.wasSimulating = false;
-					}
+					// RRF bumps the job seq when a job ends, but make sure the job key is read in this cycle to report the end
+					const jobEnded = !firmwareReset && this.jobWasRunning && typeof response.result.job.duration !== "number";
 
 					// Need this to keep track of the layers
-					this.maintainPartialModel(null, response.result);
+					this.maintainPartialModel(null, response.result, liveScope);
 
 					// Update main object model
 					try {
-						this.callbacks?.onUpdate(this, response.result);
+						this.callbacks?.onUpdate(this, response.result, liveScope);
 					} catch (e) {
 						console.error(e);
 					}
-							
+
 					// Check if any of the non-live fields have changed and query them if so
 					const keyFlags = `d99${this.verboseQueries ? "v" : ""}${this.obsoleteQueries ? "o" : ""}`, refreshAllKeys = this.refreshAllKeys;
+					const keyScope: QueryScope = { live: false, verbose: this.verboseQueries, obsolete: this.obsoleteQueries };
 					this.refreshAllKeys = false;
 					for (let key of keysToQuery) {
-						if (refreshAllKeys || this.lastSeqs[key] !== seqs[key]) {
+						if (refreshAllKeys || this.lastSeqs[key] !== seqs[key] || (key === "job" && jobEnded)) {
 							const keyResult = await this.queryObjectModel(key, keyFlags);
 							if (key === "move" && keyResult.axes.length >= (this.partialModel.limits.reportedAxes ?? 9)) {
 								keyResult.axes = await this.queryObjectModel("move.axes", keyFlags, true);
 							}
 
+							// A job that ended since the live query of this cycle is only seen here
+							if (key === "job") {
+								this.checkJobEnd(keyResult);
+							}
+
+							// RRF does not report the thumbnail data fetched by getThumbnails, so carry it over while the job file stays the same
+							if (key === "job" && keyResult.file instanceof Object && keyResult.file.thumbnails instanceof Array) {
+								const sameFile = keyResult.file.fileName === this.lastJobFile;
+								keyResult.file.thumbnails.forEach((thumbnail: any, index: number) => thumbnail.data = sameFile ? this.partialModel.job.file.thumbnails[index]?.data ?? null : null);
+							}
+
 							// Maintain internal model data
 							try {
-								this.maintainPartialModel(key, keyResult);
+								this.maintainPartialModel(key, keyResult, keyScope);
 							} catch (e) {
 								console.warn(e);
 							}
 
 							// Update main object model
 							try {
-								this.callbacks?.onUpdate(this, { [key]: keyResult }, true);
+								this.callbacks?.onUpdate(this, { [key]: keyResult }, keyScope);
 							} catch (e) {
 								console.error(e);
 							}
@@ -731,9 +716,8 @@ export class PollConnector extends BaseConnector {
 					}
 
 					// Check if the firmware has rebooted
-					if (response.result.state.upTime < this.lastUptime) {
+					if (firmwareReset) {
 						this.justConnected = true;
-						this.liveShape = null;
 
 						// Resolve pending codes
 						this.pendingCodes.forEach(code => code.reject(new OperationCancelledError()));
@@ -765,7 +749,7 @@ export class PollConnector extends BaseConnector {
 				}
 
 				// Check for updated thumbnails
-				if (this.partialModel.job.file !== null && this.partialModel.job.file.fileName !== "" &&
+				if (this.partialModel.job.file !== null && this.partialModel.job.file.fileName &&
 					this.partialModel.job.file.thumbnails.length > 0 && this.lastJobFile !== this.partialModel.job.file.fileName)
 				{
 					await this.getThumbnails(this.partialModel.job.file);
@@ -777,10 +761,10 @@ export class PollConnector extends BaseConnector {
 						}
 					});
 					this.lastJobFile = this.partialModel.job.file.fileName;
+				} else if (!this.partialModel.job.file?.fileName) {
+					// A file printed again under the same name may have been replaced in the meantime
+					this.lastJobFile = null;
 				}
-
-				// Save the last status for next time
-				this.lastStatus = this.partialModel.state.status;
 
 				// Resolve pending model updates now that this poll cycle is complete
 				const modelUpdatesToResolve = this.modelUpdatesInProgress;
@@ -1168,6 +1152,10 @@ export class PollConnector extends BaseConnector {
 	 * @param fileinfo Fileinfo instance to query thumbnails from
 	 */
 	private async getThumbnails(fileinfo: GCodeFileInfo) {
+		if (!fileinfo.fileName) {
+			return;
+		}
+
 		for (let thumbnail of fileinfo.thumbnails.filter(thumbnail => thumbnail.offset > 0)) {
 			try {
 				let offset = thumbnail.offset, thumbnailData = "";

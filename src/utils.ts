@@ -1,5 +1,3 @@
-import { MachineStatus } from "@duet3d/objectmodel";
-
 /**
  * Combine given path elements to a single path
  * @param args Path elements
@@ -26,24 +24,6 @@ export function combinePath(...args: Array<string>) {
 		}
 	}
 	return result;
-}
-
-/**
- * Check if the machine is in a pause-related state
- * @param status Machine status
- * @returns If the machine is paused
- */
-export function isPaused(status: MachineStatus) {
-	return [MachineStatus.pausing, MachineStatus.paused, MachineStatus.cancelling, MachineStatus.resuming].includes(status);
-}
-
-/**
- * Check if the machine is in a print-related state
- * @param status Machine status
- * @returns If the machine is printing
- */
-export function isPrinting(status: MachineStatus) {
-	return [MachineStatus.pausing, MachineStatus.paused, MachineStatus.cancelling, MachineStatus.resuming, MachineStatus.processing, MachineStatus.simulating].includes(status);
 }
 
 /**

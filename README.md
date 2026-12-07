@@ -16,7 +16,7 @@ The connector works for both Duets in SBC and standalone mode. Usage is as simpl
 
 ```
 import { connect, BaseConnector, Callbacks, DefaultSettings } from "@duet3d/connectors";
-import ObjectModel from "@duet3d/objectmodel";
+import ObjectModel, { type Authoritative } from "@duet3d/objectmodel";
 
 // use initial settings
 const settings = {
@@ -52,10 +52,10 @@ connector.setCallbacks({
     onReconnected: function (connector: BaseConnector): void {
         console.log("Connection established again");
     },
-    onUpdate: function (connector: BaseConnector, data: any, authoritative?: boolean): void {
+    onUpdate: function (connector: BaseConnector, data: any, authoritative?: Authoritative): void {
         // Note that this is called before the final connector instance is returned!
-        // authoritative is set when the data is a complete snapshot rather than a patch, so that
-        // properties missing from it are reset to null
+        // authoritative is set when the data is a complete snapshot of what its query asked for rather than a patch,
+        // so that properties in that scope missing from it are reset to null. Pass it on unchanged
         model.update(data, authoritative);
     },
     onVolumeChanged: function (connector: BaseConnector, volumeIndex: number): void {
