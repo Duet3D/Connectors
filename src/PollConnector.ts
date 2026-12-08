@@ -548,14 +548,14 @@ export class PollConnector extends BaseConnector {
 					delete response.result.seqs;
 
 					// Update fields that are not part of RRF yet
-					if (!isPrinting(this.partialModel.state.status) && this.lastStatus !== null && isPrinting(this.lastStatus)) {
+					if (!isPrinting(response.result.state.status) && this.lastStatus !== null && isPrinting(this.lastStatus)) {
 						response.result.job.lastFileCancelled = isPaused(this.lastStatus);
 						response.result.job.lastFileSimulated = this.wasSimulating;
 					}
 
-					if (status === MachineStatus.simulating) {
+					if (response.result.state.status === MachineStatus.simulating) {
 						this.wasSimulating = true;
-					} else if (!isPrinting(this.partialModel.state.status)) {
+					} else if (response.result.state.status === MachineStatus.processing || !isPrinting(response.result.state.status)) {
 						this.wasSimulating = false;
 					}
 

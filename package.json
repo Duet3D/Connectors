@@ -1,6 +1,6 @@
 {
   "name": "@duet3d/connectors",
-  "version": "3.6.0",
+  "version": "3.6.1",
   "description": "TypeScript implementation of the Duet3D HTTP connectors",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -21,12 +21,12 @@
   "dependencies": {
     "@duet3d/objectmodel": "~3.6.0",
     "@foxglove/crc": "^1.0.1",
-    "jszip": "^3.10.1"
+    "jszip": "^3.10.2"
   },
   "devDependencies": {
-    "@types/node": "^22.6.1",
-    "jszip": "^3.10.1",
-    "typescript": "^5.6.2"
+    "@types/node": "^26.6.11",
+    "jszip": "^3.10.2",
+    "typescript": "^6.0.3"
   },
   "files": [
     "/dist"
